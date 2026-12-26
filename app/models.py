@@ -31,7 +31,7 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-VALID_SCAN_STATUSES = ("pending", "running", "completed", "failed")
+VALID_SCAN_STATUSES = ("pending", "running", "completed", "partial", "failed")
 VALID_SEVERITIES = ("info", "low", "medium", "high", "critical")
 VALID_AUDIT_OUTCOMES = ("success", "failure", "denied", "error", "info")
 
@@ -101,7 +101,7 @@ class Scan(Base):
     __tablename__ = "scans"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed')",
+            "status IN ('pending', 'running', 'completed', 'partial', 'failed')",
             name="ck_scans_valid_status",
         ),
         CheckConstraint(

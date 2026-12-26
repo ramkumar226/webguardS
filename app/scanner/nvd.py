@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -86,18 +87,23 @@ def _extract_english_description(descriptions: Any) -> str:
     return "No English description provided by NVD."
 
 
-def parse_nvd_response(raw_json: str, *, max_results: int = _MAX_RESULTS_PER_QUERY) -> list[dict[str, Any]]:
-    """Defensively parse untrusted NVD v2.0 JSON into a bounded list of clean records."""
+def parse_nvd_response_strict(
+    raw_json: str, *, max_results: int = _MAX_RESULTS_PER_QUERY
+) -> tuple[list[dict[str, Any]], bool]:
+    """Parse untrusted NVD v2.0 JSON and return (records, is_valid_payload).
+
+    Distinguishes a valid empty result ('0 CVEs') from malformed/unexpected JSON.
+    """
     try:
         payload = json.loads(raw_json)
     except json.JSONDecodeError:
-        return []
+        return [], False
 
     if not isinstance(payload, dict):
-        return []
+        return [], False
     vulns = payload.get("vulnerabilities")
     if not isinstance(vulns, list):
-        return []
+        return [], False
 
     parsed: list[dict[str, Any]] = []
     for entry in vulns:
@@ -114,7 +120,22 @@ def parse_nvd_response(raw_json: str, *, max_results: int = _MAX_RESULTS_PER_QUE
         score = _extract_cvss_score(cve.get("metrics"))
         desc = _extract_english_description(cve.get("descriptions"))
         parsed.append({"id": cve_id, "cvss_score": score, "description": desc})
-    return parsed
+    return parsed, True
+
+
+def parse_nvd_response(raw_json: str, *, max_results: int = _MAX_RESULTS_PER_QUERY) -> list[dict[str, Any]]:
+    """Defensively parse untrusted NVD v2.0 JSON into a bounded list of clean records."""
+    records, _ = parse_nvd_response_strict(raw_json, max_results=max_results)
+    return records
+
+
+@dataclass(frozen=True)
+class NvdLookupResult:
+    """Explicit lookup outcome so failures are never reported as '0 CVEs'."""
+
+    status: str  # "ok", "cached", "unavailable", or "skipped"
+    findings: list[ScanFinding]
+    message: str | None = None
 
 
 def _origin_from_base_url(base_url: str) -> str:
@@ -179,75 +200,9 @@ class NvdClient:
             row.expires_at = expires
         db.commit()
 
-    def lookup_potential_cves(
-        self,
-        product: str,
-        version: str,
-        *,
-        db: Session | None = None,
-        now: datetime | None = None,
+    def _build_findings(
+        self, norm_product: str, norm_version: str, records: list[dict[str, Any]]
     ) -> list[ScanFinding]:
-        """Look up potential CVEs for a product+version banner using SafeHttpClient."""
-        norm_product = (product or "").strip().lower()
-        norm_version = (version or "").strip().lower()
-        if not _PRODUCT_RE.fullmatch(norm_product) or not _VERSION_RE.fullmatch(norm_version):
-            return []
-
-        current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
-        query_key = f"{norm_product}:{norm_version}"
-        records: list[dict[str, Any]] | None = None
-
-        if db is not None:
-            records = self._read_cache(db, query_key, current)
-
-        if records is None:
-            params = urlencode(
-                {
-                    "keywordSearch": f"{norm_product} {norm_version}",
-                    "resultsPerPage": str(_MAX_RESULTS_PER_QUERY),
-                }
-            )
-            url = f"{self._base_url}?{params}"
-            headers = {"Accept": "application/json"}
-            if self._api_key:
-                headers["apiKey"] = self._api_key
-
-            try:
-                response = self._client.get(url, headers=headers)
-            except SafeHttpError:
-                return []
-
-            if response.status_code != 200:
-                return []
-
-            raw_json = response.body.decode("utf-8", errors="replace")
-            records = parse_nvd_response(raw_json)
-            if db is not None:
-                # Store only the sanitized bounded subset rather than arbitrary raw payloads.
-                safe_cache_payload = json.dumps(
-                    {
-                        "vulnerabilities": [
-                            {
-                                "cve": {
-                                    "id": r["id"],
-                                    "descriptions": [{"lang": "en", "value": r["description"]}],
-                                    "metrics": (
-                                        {
-                                            "cvssMetricV31": [
-                                                {"cvssData": {"baseScore": r["cvss_score"]}}
-                                            ]
-                                        }
-                                        if r["cvss_score"] is not None
-                                        else {}
-                                    ),
-                                }
-                            }
-                            for r in records
-                        ]
-                    }
-                )
-                self._write_cache(db, query_key, safe_cache_payload, current)
-
         findings: list[ScanFinding] = []
         for item in records:
             cve_id = item["id"]
@@ -274,3 +229,112 @@ class NvdClient:
                 )
             )
         return findings
+
+    def lookup_potential_cves_with_status(
+        self,
+        product: str,
+        version: str,
+        *,
+        db: Session | None = None,
+        now: datetime | None = None,
+    ) -> NvdLookupResult:
+        """Look up potential CVEs and explicitly distinguish errors from 0 results."""
+        norm_product = (product or "").strip().lower()
+        norm_version = (version or "").strip().lower()
+        if not _PRODUCT_RE.fullmatch(norm_product) or not _VERSION_RE.fullmatch(norm_version):
+            return NvdLookupResult(
+                status="skipped",
+                findings=[],
+                message="Invalid or incomplete product/version banner.",
+            )
+
+        current = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+        query_key = f"{norm_product}:{norm_version}"
+
+        if db is not None:
+            cached = self._read_cache(db, query_key, current)
+            if cached is not None:
+                return NvdLookupResult(
+                    status="cached",
+                    findings=self._build_findings(norm_product, norm_version, cached),
+                )
+
+        params = urlencode(
+            {
+                "keywordSearch": f"{norm_product} {norm_version}",
+                "resultsPerPage": str(_MAX_RESULTS_PER_QUERY),
+            }
+        )
+        url = f"{self._base_url}?{params}"
+        headers = {"Accept": "application/json"}
+        if self._api_key:
+            headers["apiKey"] = self._api_key
+
+        try:
+            response = self._client.get(url, headers=headers)
+        except SafeHttpError:
+            return NvdLookupResult(
+                status="unavailable",
+                findings=[],
+                message="CVE lookup unavailable (NVD request failed or timed out).",
+            )
+
+        if response.status_code != 200:
+            return NvdLookupResult(
+                status="unavailable",
+                findings=[],
+                message=f"CVE lookup unavailable (NVD returned HTTP {response.status_code}).",
+            )
+
+        raw_json = response.body.decode("utf-8", errors="replace")
+        records, is_valid = parse_nvd_response_strict(raw_json)
+        if not is_valid:
+            return NvdLookupResult(
+                status="unavailable",
+                findings=[],
+                message="CVE lookup unavailable (invalid NVD response format).",
+            )
+
+        if db is not None:
+            # Store only the sanitized bounded subset rather than arbitrary raw payloads.
+            safe_cache_payload = json.dumps(
+                {
+                    "vulnerabilities": [
+                        {
+                            "cve": {
+                                "id": r["id"],
+                                "descriptions": [{"lang": "en", "value": r["description"]}],
+                                "metrics": (
+                                    {
+                                        "cvssMetricV31": [
+                                            {"cvssData": {"baseScore": r["cvss_score"]}}
+                                        ]
+                                    }
+                                    if r["cvss_score"] is not None
+                                    else {}
+                                ),
+                            }
+                        }
+                        for r in records
+                    ]
+                }
+            )
+            self._write_cache(db, query_key, safe_cache_payload, current)
+
+        return NvdLookupResult(
+            status="ok",
+            findings=self._build_findings(norm_product, norm_version, records),
+        )
+
+    def lookup_potential_cves(
+        self,
+        product: str,
+        version: str,
+        *,
+        db: Session | None = None,
+        now: datetime | None = None,
+    ) -> list[ScanFinding]:
+        """Look up potential CVEs for a product+version banner using SafeHttpClient."""
+        return self.lookup_potential_cves_with_status(
+            product, version, db=db, now=now
+        ).findings

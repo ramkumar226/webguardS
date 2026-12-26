@@ -14,6 +14,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 import subprocess
+import threading
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -145,6 +146,92 @@ def parse_nmap_xml(xml_text: str, *, max_bytes: int = DEFAULT_XML_MAX_BYTES) -> 
     return services
 
 
+_READ_CHUNK_BYTES = 8192
+
+
+def run_command_bounded(
+    cmd: list[str],
+    *,
+    timeout_seconds: int,
+    max_stdout_bytes: int,
+) -> tuple[int, str]:
+    """Run a command with shell=False and cap stdout WHILE reading it (kills on overflow/timeout)."""
+    if max_stdout_bytes <= 0:
+        raise PortScanError("max_stdout_bytes must be positive.")
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            shell=False,  # nosec B603 - fixed argv list, validated IP, '--' terminator
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise PortScanError("Nmap executable is not installed on this host.") from exc
+
+    assert proc.stdout is not None
+    buffer = bytearray()
+    overflow = threading.Event()
+    stop = threading.Event()
+
+    def _reader() -> None:
+        try:
+            while not stop.is_set():
+                chunk = proc.stdout.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if len(buffer) + len(chunk) > max_stdout_bytes:
+                    overflow.set()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                buffer.extend(chunk)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_seconds)
+
+    if thread.is_alive():
+        stop.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        thread.join(timeout=2)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise PortScanError(f"Nmap scan timed out after {timeout_seconds} seconds.")
+
+    if overflow.is_set():
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise PortScanError(
+            f"Nmap output exceeded maximum allowed size ({max_stdout_bytes} bytes)."
+        )
+
+    try:
+        returncode = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        raise PortScanError(f"Nmap scan timed out after {timeout_seconds} seconds.") from exc
+
+    return returncode, buffer.decode("utf-8", errors="replace")
+
+
 def scan_allowlisted_ports(
     allowlist: TargetAllowlist,
     target_url: str,
@@ -155,7 +242,7 @@ def scan_allowlisted_ports(
     allow_private_lab: bool = True,
     max_xml_bytes: int = DEFAULT_XML_MAX_BYTES,
     resolver: ResolverFunc = socket.getaddrinfo,
-    runner: RunnerFunc = subprocess.run,
+    runner: RunnerFunc | None = None,
 ) -> tuple[list[ServiceInfo], list[ScanFinding]]:
     """Run restricted non-root Nmap against an allowlisted target's validated IP."""
     if timeout_seconds <= 0 or timeout_seconds > 300:
@@ -170,24 +257,33 @@ def scan_allowlisted_ports(
     port_tuple = _validate_ports(ports if ports is not None else (validated.origin.port,))
     cmd = _build_nmap_command(nmap_bin, validated_ip, port_tuple)
 
-    try:
-        completed = runner(
+    if runner is not None:
+        try:
+            completed = runner(
+                cmd,
+                shell=False,  # nosec B603 - fixed argv list, validated IP, '--' terminator
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise PortScanError("Nmap executable is not installed on this host.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise PortScanError(f"Nmap scan timed out after {timeout_seconds} seconds.") from exc
+        returncode = completed.returncode
+        stdout_text = completed.stdout or ""
+    else:
+        returncode, stdout_text = run_command_bounded(
             cmd,
-            shell=False,  # nosec B603 - fixed argv list, validated IP, '--' terminator
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_xml_bytes,
         )
-    except FileNotFoundError as exc:
-        raise PortScanError("Nmap executable is not installed on this host.") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise PortScanError(f"Nmap scan timed out after {timeout_seconds} seconds.") from exc
 
-    if completed.returncode != 0:
-        raise PortScanError(f"Nmap exited with non-zero status ({completed.returncode}).")
+    if returncode != 0:
+        raise PortScanError(f"Nmap exited with non-zero status ({returncode}).")
 
-    services = parse_nmap_xml(completed.stdout or "", max_bytes=max_xml_bytes)
+    services = parse_nmap_xml(stdout_text, max_bytes=max_xml_bytes)
     findings: list[ScanFinding] = []
     for svc in services:
         banner = " ".join(part for part in (svc.product, svc.version) if part).strip()
