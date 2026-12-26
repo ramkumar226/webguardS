@@ -29,3 +29,6 @@ python-multipart==0.0.37
 starlette==1.11.2
 typing-inspection==0.4.5
 uvicorn==0.58.0
+
+# Module 6: Safe XML parsing for restricted Nmap output
+defusedxml==0.7.1
