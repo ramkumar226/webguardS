@@ -1,0 +1,4 @@
+# Pinned runtime dependencies (exact versions for reproducible builds).
+# Module 2: Database Layer
+SQLAlchemy==2.1.10
+typing_extensions==4.16.0
