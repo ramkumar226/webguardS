@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — WebGuard{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Welcome, {{ user.username }}</h1>
+  <p class="subtitle">You are signed in securely to WebGuard.</p>
+  <div class="notice">
+    Scanner dashboard controls and allowlisted target runs will appear here once Modules 5–8 are completed.
+  </div>
+</section>
+{% endblock %}

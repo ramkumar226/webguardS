@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Register — WebGuard{% endblock %}
+{% block content %}
+<section class="card card-narrow">
+  <h1>Create an account</h1>
+  <p class="subtitle">Use a unique passphrase of at least 12 characters.</p>
+
+  {% if error %}
+    <div class="alert-error" role="alert">{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="/register" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+    <div class="field">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" maxlength="32" value="{{ username_value }}" required autofocus>
+    </div>
+
+    <div class="field">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" maxlength="254" value="{{ email_value }}" required>
+    </div>
+
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" minlength="12" maxlength="128" required>
+    </div>
+
+    <div class="field">
+      <label for="password_confirm">Confirm password</label>
+      <input id="password_confirm" name="password_confirm" type="password" minlength="12" maxlength="128" required>
+    </div>
+
+    <button class="btn btn-primary" type="submit">Create account</button>
+  </form>
+
+  <p class="form-footer">
+    Already have an account? <a href="/login">Log in</a>
+  </p>
+</section>
+{% endblock %}
