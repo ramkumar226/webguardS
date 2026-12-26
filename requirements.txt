@@ -2,3 +2,9 @@
 # Module 2: Database Layer
 SQLAlchemy==2.1.10
 typing_extensions==4.16.0
+
+# Module 3: Security Core (Argon2id password hashing)
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0
+cffi==2.1.1
+pycparser==3.12
